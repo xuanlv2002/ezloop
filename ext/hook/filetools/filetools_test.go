@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
 
@@ -586,5 +588,64 @@ func TestMergeCR(t *testing.T) {
 	}
 	if got := mergeCR("no carriage"); got != "no carriage" {
 		t.Errorf("plain text changed: %q", got)
+	}
+}
+
+// terminal 只做短同步命令：默认 60s、上限 300s，写死不给调——遇到超时该换
+// 共享终端，而不是把等待越调越长。
+func TestTerminalTimeoutClamp(t *testing.T) {
+	if got := clampTimeoutS(0); got != 60*time.Second {
+		t.Errorf("默认超时应为 60s，得 %v", got)
+	}
+	if got := clampTimeoutS(-5); got != 60*time.Second {
+		t.Errorf("负值应回落默认 60s，得 %v", got)
+	}
+	if got := clampTimeoutS(3600); got != 300*time.Second {
+		t.Errorf("上限应为 300s，得 %v", got)
+	}
+	if got := clampTimeoutS(120); got != 120*time.Second {
+		t.Errorf("上限内原样生效，得 %v", got)
+	}
+}
+
+// 超时文案要明确导向共享终端的 run 动作，不能再说"调大 timeout_s 重跑"。
+func TestTerminalDescSteersLongTasksToSharedTerm(t *testing.T) {
+	desc := terminalDesc()
+	for _, want := range []string{"term_action 的 run 动作", "不要用它", "上限 300 秒"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("工具说明应包含 %q: %q", want, desc)
+		}
+	}
+	for _, stale := range []string{"10 分钟", "3600", "调大 timeout_s"} {
+		if strings.Contains(desc, stale) {
+			t.Errorf("工具说明不应再出现 %q: %q", stale, desc)
+		}
+	}
+	/* 参数说明与实际上限一致 */
+	f, ok := reflect.TypeOf(terminalArgs{}).FieldByName("TimeoutS")
+	if !ok || !strings.Contains(f.Tag.Get("desc"), "默认 60，上限 300") {
+		t.Errorf("timeout_s 的参数说明应标明默认 60、上限 300: %q", f.Tag.Get("desc"))
+	}
+}
+
+// 同步命令输出封顶：超过 头+尾 时中间折叠，首尾保留。
+func TestCapTerminalOutput(t *testing.T) {
+	small := strings.Repeat("a", 1000)
+	if got := capTerminalOutput(small); got != small {
+		t.Errorf("小输出不应改动")
+	}
+	big := strings.Repeat("H", termOutHead) + strings.Repeat("M", 50000) + strings.Repeat("T", termOutTail)
+	got := capTerminalOutput(big)
+	if !strings.HasPrefix(got, strings.Repeat("H", termOutHead)) {
+		t.Errorf("头部应完整保留")
+	}
+	if !strings.HasSuffix(got, strings.Repeat("T", termOutTail)) {
+		t.Errorf("尾部应完整保留")
+	}
+	if !strings.Contains(got, "中间省略 50000 字节") {
+		t.Errorf("应标出省略字节数: %.80q", got[termOutHead:termOutHead+60])
+	}
+	if strings.Contains(got, "MMMM") {
+		t.Errorf("中段应被折叠")
 	}
 }
