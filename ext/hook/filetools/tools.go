@@ -319,6 +319,7 @@ func lineSpan(s string) int {
 type terminalArgs struct {
 	Command  string `json:"command" desc:"完整终端命令，语法须与当前系统一致"`
 	TimeoutS int    `json:"timeout_s" desc:"总超时秒数（默认 600，上限 3600）。超时杀进程树，已产出输出与超时标记照常返回"`
+	Tail     int    `json:"tail,omitempty" desc:"只返回输出末尾 N 行（0 = 全量）。输出很长时用它限行，不必拼 head/tail 管道"`
 }
 
 /*
@@ -333,9 +334,13 @@ terminalcmd_windows.go）。仍按 OEM 代码页输出的老程序由 decodeOutp
 兜底解码。不做 shell 探测与切换——设计立场是
 "模型适配环境"：工具描述与 system 注入都标明当前系统，模型据此书写
 对应语法（Windows 写 dir/type/findstr，类 Unix 写 ls/cat/grep）。
-输出为 stdout+stderr 合并；退出码非零时输出与退出码一并作为正常结果
-返回（不报工具错误）——真实报错信息是模型自纠的依据，仅执行失败
-（无法启动/取消）才是 error。
+输出为 stdout+stderr 合并，进上下文前做不丢信息的清理（cleanOutput）：
+剥 ANSI 转义、合并 \r 进度覆盖。退出码恒在末行（[exit code N]，成功也带
+0）；退出码非零时输出与退出码一并作为正常结果返回（不报工具错误）——
+真实报错信息是模型自纠的依据，仅执行失败（无法启动/取消）才是 error。
+命令留下后台子进程（& 启动的服务、dev server、容器）时管道写端被占，
+进程退出后 I/O 不会结束——这不影响已拿到的输出与退出码，照常返回并
+注明（此前被当成执行失败，整段输出被丢掉）。
 */
 func terminalTool(workDir string) types.Tool {
 	return types.NewTool("terminal", terminalDesc(),
@@ -352,22 +357,86 @@ func terminalTool(workDir string) types.Tool {
 			cmd.Stdout, cmd.Stderr = stream, stream
 			err := cmd.Run()
 			stream.close()
-			out := stream.bytes()
-			text := strings.TrimSpace(decodeOutput(out))
+			out := strings.TrimSpace(cleanOutput(stream.bytes()))
 			if errors.Is(tctx.Err(), context.DeadlineExceeded) {
 				// 超时与退出码同权：作为正常结果返回（已产出输出 + 标记），
 				// 模型据此改用 term_* 或调大 timeout_s 重跑，不误判命令失败
-				return text + fmt.Sprintf("\n[超时 %s 后终止：命令未跑完；长驻/交互命令改用 term_* 系工具，或调大 timeout_s 重试]", timeout), nil
+				return tailLines(out, in.Tail) + fmt.Sprintf("\n[超时 %s 后终止：命令未跑完；长驻/交互命令改用 term_* 系工具，或调大 timeout_s 重试]", timeout), nil
 			}
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) {
-				return text + fmt.Sprintf("\n[exit code %d]", exitErr.ExitCode()), nil
+			if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+				// ErrWaitDelay = 进程已退出、只是 I/O 没收口（后台子进程占着管道）：
+				// 输出与退出码都有效，不算失败
+				if code := exitCodeOf(err); code >= 0 {
+					return tailLines(out, in.Tail) + fmt.Sprintf("\n[exit code %d]", code), nil
+				}
+				return tailLines(out, in.Tail), fmt.Errorf("run: %w", err)
 			}
-			if err != nil {
-				return text, fmt.Errorf("run: %w", err)
-			}
-			return text, nil
+			return tailLines(out, in.Tail) + fmt.Sprintf("\n[exit code %d]", cmd.ProcessState.ExitCode()), nil
 		})
+}
+
+/* exitCodeOf 取执行失败结果里的退出码（非退出类错误返回 -1）。 */
+func exitCodeOf(err error) int {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return -1
+}
+
+/* tailLines 取输出末尾 n 行（n<=0 原样返回）；截掉前面部分时标出省略行数。 */
+func tailLines(out string, n int) string {
+	if n <= 0 {
+		return out
+	}
+	lines := strings.Split(out, "\n")
+	if len(lines) <= n {
+		return out
+	}
+	return fmt.Sprintf("…（前面 %d 行已省略）\n%s", len(lines)-n, strings.Join(lines[len(lines)-n:], "\n"))
+}
+
+var (
+	/* ansiRe：ESC 开头的转义序列（颜色、光标、清屏、字符集等） */
+	ansiRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()#][0-9A-Za-z]|\x1b[@-Z\\-_]`)
+	/* bareCSIRe：采集层丢了 ESC 的裸序列（[33m、[0m、[2J、[?25l）。必须以数字
+	   起头、以字母结尾，正文里的方括号（[main abc]、[2024-01-01]）不会误伤 */
+	bareCSIRe = regexp.MustCompile(`\[\??[0-9][0-9;]*[A-Za-z~]`)
+)
+
+/* stripANSI 剥掉 ANSI 转义序列（含丢了 ESC 的裸 [33m 形式）。 */
+func stripANSI(s string) string {
+	if !strings.Contains(s, "\x1b") && !strings.Contains(s, "[") {
+		return s
+	}
+	s = ansiRe.ReplaceAllString(s, "")
+	s = bareCSIRe.ReplaceAllString(s, "")
+	return s
+}
+
+/*
+mergeCR 合并 \r 进度覆盖：同一物理行里 \r 之前的内容被后面覆写，只留最后
+一段。行尾的 \r（CRLF 换行）直接去掉，不算覆盖。终端里人看到的是一行
+"progress 99%"，进上下文不应是几十次拼接。
+*/
+func mergeCR(s string) string {
+	if !strings.Contains(s, "\r") {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		if k := strings.LastIndex(line, "\r"); k >= 0 {
+			line = line[k+1:]
+		}
+		lines[i] = line
+	}
+	return strings.Join(lines, "\n")
+}
+
+/* cleanOutput 是 terminal 输出进上下文前的清理：剥 ANSI → 合并 \r。 */
+func cleanOutput(b []byte) string {
+	return mergeCR(stripANSI(decodeOutput(b)))
 }
 
 /* clampTimeoutS 归一总超时：0/负 = 默认 10 分钟，上限 1 小时。 */
@@ -434,7 +503,7 @@ func (w *streamWriter) flushLocked() {
 		return
 	}
 	w.pending = append([]byte(nil), rest...)
-	text := decodeOutput(prefix)
+	text := mergeCR(stripANSI(decodeOutput(prefix)))
 	if strings.TrimSpace(text) == "" {
 		return
 	}
@@ -477,26 +546,46 @@ func (w *streamWriter) bytes() []byte {
 
 代码页（简中 GBK）输出，非 UTF-8 字节按 GB18030（GBK 超集）解码，
 失败再剥离无效字节（原文输出不可强求）。chcp 65001 重定向会带 BOM，一并剥掉。
+
+逐行独立判定：命令输出常是多个程序拼接（UTF-8 为主，个别老程序吐 GBK），
+按整段判定时一个坏字节就会把整段中文重解成乱码。
 */
 func decodeOutput(b []byte) string {
 	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
 	if utf8.Valid(b) {
 		return string(b)
 	}
-	if out, err := simplifiedchinese.GB18030.NewDecoder().Bytes(b); err == nil {
-		return string(out)
+	return decodeLines(b)
+}
+
+/*
+decodeLines 逐行判定解码：命令输出常是多个程序拼接（UTF-8 为主，个别老程序
+吐 GBK）。某一行不是合法 UTF-8 才按 GB18030 解这一行，解不出就只剔该行的
+无效字节——按整段判定时，一个坏字节就会把整段中文重解成乱码。
+*/
+func decodeLines(b []byte) string {
+	lines := strings.Split(string(b), "\n")
+	for i, line := range lines {
+		if utf8.ValidString(line) {
+			continue
+		}
+		if out, err := simplifiedchinese.GB18030.NewDecoder().Bytes([]byte(line)); err == nil && utf8.Valid(out) {
+			lines[i] = string(out)
+			continue
+		}
+		lines[i] = strings.ToValidUTF8(line, "")
 	}
-	return strings.ToValidUTF8(string(b), "")
+	return strings.Join(lines, "\n")
 }
 
 /* terminalDesc 按当前系统给模型提示对应 shell 语法；GOOS 进程内恒定。 */
 func terminalDesc() string {
 	if runtime.GOOS == "windows" {
 		return "在系统终端执行命令（当前系统 Windows，cmd 语法：dir、type、findstr、&、&&、|）；" +
-			"非零退出码时输出与错误码一并返回，据此修正命令。总超时默认 10 分钟（timeout_s 可调，上限 1 小时），" +
-			"超时终止并带回已产出输出；长驻/交互命令用 term_* 系工具"
+			"末行恒带 [exit code N]（成功为 0）。总超时默认 10 分钟（timeout_s 可调，上限 1 小时），" +
+			"超时终止并带回已产出输出；输出很长用 tail 只取末尾 N 行；长驻/交互命令用 term_* 系工具"
 	}
 	return "在系统终端执行命令（当前系统 " + runtime.GOOS + "，POSIX sh 语法：ls、cat、grep、管道与 &&）；" +
-		"非零退出码时输出与错误码一并返回，据此修正命令。总超时默认 10 分钟（timeout_s 可调，上限 1 小时），" +
-		"超时终止并带回已产出输出；长驻/交互命令用 term_* 系工具"
+		"末行恒带 [exit code N]（成功为 0）。总超时默认 10 分钟（timeout_s 可调，上限 1 小时），" +
+		"超时终止并带回已产出输出；输出很长用 tail 只取末尾 N 行；长驻/交互命令用 term_* 系工具"
 }

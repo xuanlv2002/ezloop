@@ -457,3 +457,134 @@ func TestDecodeOutputBOM(t *testing.T) {
 		t.Fatalf("bom strip: %q", got)
 	}
 }
+
+// 成功命令末行也带退出码（恒为 [exit code 0]）：模型不必靠"有没有报错"猜成败。
+func TestTerminalExitCodeAlwaysPresent(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns a real shell")
+	}
+	hook := New(fs.NewLocal(t.TempDir()))
+	out := runTool(t, hook, "terminal", `{"command":"echo plain-ok"}`)
+	if !strings.Contains(out, "plain-ok") {
+		t.Fatalf("output missing: %q", out)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(out), "[exit code 0]") {
+		t.Fatalf("exit code must be the last line: %q", out)
+	}
+}
+
+// 命令留下后台子进程（& 启动的服务）时管道写端被占：进程已退出，输出与
+// 退出码都有效，必须照常返回——此前被当成执行失败，整段输出被丢掉。
+func TestTerminalBackgroundChildKeepsOutput(t *testing.T) {
+	if testing.Short() || runtime.GOOS == "windows" {
+		t.Skip("spawns a real shell; cmd 起后台进程的语义不同")
+	}
+	hook := New(fs.NewLocal(t.TempDir()))
+	p := testutil.Scripted(
+		testutil.ToolCalls(testutil.Call("1", "terminal", `{"command":"echo SPAWNED_OK & sleep 20; echo DONE"}`)),
+		testutil.Text("done"),
+	)
+	state, err := core.NewAgent(p, core.WithHooks(hook)).Run(context.Background(), "hi")
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	for _, m := range state.Messages {
+		if m.Role != types.RoleTool {
+			continue
+		}
+		if m.Err != "" {
+			t.Fatalf("background child must not be tool error: %q", m.Err)
+		}
+		if !strings.Contains(m.Content, "SPAWNED_OK") || !strings.Contains(m.Content, "DONE") {
+			t.Fatalf("output was dropped: %q", m.Content)
+		}
+		if !strings.Contains(m.Content, "[exit code 0]") {
+			t.Fatalf("exit code missing: %q", m.Content)
+		}
+		return
+	}
+	t.Fatal("no tool result message")
+}
+
+// tail：只回末尾 N 行，并标出省略了多少行（替代 head/tail 管道）。
+func TestTerminalTail(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns a real shell")
+	}
+	hook := New(fs.NewLocal(t.TempDir()))
+	cmd := "for i in 1 2 3 4 5 6 7 8 9 10; do echo line$i; done"
+	if runtime.GOOS == "windows" {
+		cmd = "for /L %i in (1,1,10) do @echo line%i"
+	}
+	args, _ := json.Marshal(map[string]any{"command": cmd, "tail": 3})
+	out := runTool(t, hook, "terminal", string(args))
+	if !strings.Contains(out, "line8") || !strings.Contains(out, "line10") || strings.Contains(out, "line7") {
+		t.Fatalf("tail must keep only the last 3 lines: %q", out)
+	}
+	if !strings.Contains(out, "前面 7 行已省略") {
+		t.Fatalf("omitted-line count missing: %q", out)
+	}
+}
+
+// 单个坏字节只影响所在行：其余行的中文不能被整段重解成乱码。
+func TestDecodeOutputLineWise(t *testing.T) {
+	good := "中文OK"
+	bad := "bad\xffbyte"
+	in := []byte(good + "\n" + bad + "\n" + good + "\n")
+	got := decodeOutput(in)
+	if strings.Count(got, good) != 2 {
+		t.Fatalf("good lines corrupted: %q", got)
+	}
+	if strings.ContainsRune(got, 0xff) || !strings.Contains(got, "bad\ufffdbyte") {
+		t.Fatalf("invalid byte should be replaced in place: %q", got)
+	}
+}
+
+// GBK 行与 UTF-8 行混排（Windows 老程序）：GBK 行解回中文，UTF-8 行原样。
+func TestDecodeOutputMixedGBK(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("由真实 Windows 输出覆盖；此处直接验 decodeLines")
+	}
+	utf8Line := "第一行UTF8"
+	gbk, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte("第二行GBK"))
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	got := decodeLines([]byte(utf8Line + "\n" + string(gbk) + "\n"))
+	if got != utf8Line+"\n第二行GBK\n" {
+		t.Fatalf("mixed decode: %q", got)
+	}
+}
+
+// 剥 ANSI：ESC 序列与丢了 ESC 的裸序列（[33m）都要清掉，正文里的方括号不误伤。
+func TestStripANSI(t *testing.T) {
+	cases := map[string]string{
+		"\x1b[31mRED\x1b[0m":        "RED",
+		"\x1b[2J\x1b[Hhello":        "hello",
+		"\x1b[?25lhidden\x1b[?25h":  "hidden",
+		"[33myellow[0m":             "yellow",
+		"[2Jcleared":                "cleared",
+		"[main abc 123]: ok":        "[main abc 123]: ok",
+		"[2024-01-01] 日志":           "[2024-01-01] 日志",
+		"a\x1b]0;title\x07b":        "ab",
+		"vim: \x1b[1;24r\x1b[12;1H": "vim: ",
+	}
+	for in, want := range cases {
+		if got := stripANSI(in); got != want {
+			t.Errorf("stripANSI(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// 合并 \r 进度覆盖：人眼看到的一行进上下文也是一行；CRLF 仍按换行。
+func TestMergeCR(t *testing.T) {
+	if got := mergeCR("progress 0%\rprogress 1%\rprogress 2%\n"); got != "progress 2%\n" {
+		t.Errorf("progress overwrite: %q", got)
+	}
+	if got := mergeCR("a\r\nb\r\n"); got != "a\nb\n" {
+		t.Errorf("CRLF must stay a newline: %q", got)
+	}
+	if got := mergeCR("no carriage"); got != "no carriage" {
+		t.Errorf("plain text changed: %q", got)
+	}
+}
