@@ -38,6 +38,27 @@ type ToolOutputData struct {
 /* termLiveInterval 是实时输出的最小事件间隔：长任务高频输出不塞满事件队列。 */
 const termLiveInterval = 150 * time.Millisecond
 
+/*
+terminal 是"几秒出结果的一次性命令"专用：默认 60s、上限 5 分钟。会跑更久的
+（下载、构建、dev server、容器）必须走共享终端——同步等待期间模型看不见
+进度、被终止时只剩尾部输出，用户也不知道要等多久。上限写死不给调：模型
+遇到超时就该换工具，而不是把等待时间越调越长。
+*/
+const (
+	terminalDefaultTimeoutS = 60
+	terminalMaxTimeoutS     = 300
+)
+
+/*
+	termOutHead / termOutTail 是同步命令输出保留的头尾字节数：中间折叠成一行
+
+省略说明。一次性命令的输出超过这个量，说明它本来就不该用同步方式跑。
+*/
+const (
+	termOutHead = 16 << 10
+	termOutTail = 8 << 10
+)
+
 const readDefaultLines = 2000     // 默认读取行数，防大文件一次撑爆上下文
 const readMaxChars = 200_000      // 单次结果字符上限：分页限行不限字节，单行超长（minified）文件需另行设防
 const readMaxImageBytes = 8 << 20 // 图片字节上限：超出不进上下文（多模态请求体积防线）
@@ -318,7 +339,7 @@ func lineSpan(s string) int {
 
 type terminalArgs struct {
 	Command  string `json:"command" desc:"完整终端命令，语法须与当前系统一致"`
-	TimeoutS int    `json:"timeout_s" desc:"总超时秒数（默认 600，上限 3600）。超时杀进程树，已产出输出与超时标记照常返回"`
+	TimeoutS int    `json:"timeout_s,omitempty" desc:"总超时秒数（默认 60，上限 300）。超时杀进程树，已产出输出与超时标记照常返回"`
 	Tail     int    `json:"tail,omitempty" desc:"只返回输出末尾 N 行（0 = 全量）。输出很长时用它限行，不必拼 head/tail 管道"`
 }
 
@@ -357,11 +378,11 @@ func terminalTool(workDir string) types.Tool {
 			cmd.Stdout, cmd.Stderr = stream, stream
 			err := cmd.Run()
 			stream.close()
-			out := strings.TrimSpace(cleanOutput(stream.bytes()))
+			out := strings.TrimSpace(capTerminalOutput(cleanOutput(stream.bytes())))
 			if errors.Is(tctx.Err(), context.DeadlineExceeded) {
 				// 超时与退出码同权：作为正常结果返回（已产出输出 + 标记），
 				// 模型据此改用 term_* 或调大 timeout_s 重跑，不误判命令失败
-				return tailLines(out, in.Tail) + fmt.Sprintf("\n[超时 %s 后终止：命令未跑完；长驻/交互命令改用 term_* 系工具，或调大 timeout_s 重试]", timeout), nil
+				return tailLines(out, in.Tail) + fmt.Sprintf("\n[超时 %s 后终止：命令未跑完。terminal 只用于几秒内出结果的命令；会跑较久的（下载/构建/dev server/容器）改用 term_action 的 run 动作——不阻塞、能看进度、可取最终结果]", timeout), nil
 			}
 			if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 				// ErrWaitDelay = 进程已退出、只是 I/O 没收口（后台子进程占着管道）：
@@ -442,10 +463,10 @@ func cleanOutput(b []byte) string {
 /* clampTimeoutS 归一总超时：0/负 = 默认 10 分钟，上限 1 小时。 */
 func clampTimeoutS(s int) time.Duration {
 	if s <= 0 {
-		s = 600
+		s = terminalDefaultTimeoutS
 	}
-	if s > 3600 {
-		s = 3600
+	if s > terminalMaxTimeoutS {
+		s = terminalMaxTimeoutS
 	}
 	return time.Duration(s) * time.Second
 }
@@ -581,11 +602,28 @@ func decodeLines(b []byte) string {
 /* terminalDesc 按当前系统给模型提示对应 shell 语法；GOOS 进程内恒定。 */
 func terminalDesc() string {
 	if runtime.GOOS == "windows" {
-		return "在系统终端执行命令（当前系统 Windows，cmd 语法：dir、type、findstr、&、&&、|）；" +
-			"末行恒带 [exit code N]（成功为 0）。总超时默认 10 分钟（timeout_s 可调，上限 1 小时），" +
-			"超时终止并带回已产出输出；输出很长用 tail 只取末尾 N 行；长驻/交互命令用 term_* 系工具"
+		return "执行一条很快出结果的命令（当前系统 Windows，cmd 语法：dir、type、findstr、&、&&、|）。" +
+			"只用于几秒内返回的一次性命令：查状态、读版本、小脚本。" +
+			"**会跑较久的一律不要用它**（下载、安装依赖、构建、测试套件、dev server、容器）——同步等待期间看不到进度、被终止只剩尾部输出；这类用 term_action 的 run 动作。" +
+			"默认 60 秒超时（timeout_s 上限 300 秒），超时终止并带回已产出输出。" +
+			"末行恒带 [exit code N]（成功为 0）；输出很长用 tail 只取末尾 N 行"
 	}
-	return "在系统终端执行命令（当前系统 " + runtime.GOOS + "，POSIX sh 语法：ls、cat、grep、管道与 &&）；" +
-		"末行恒带 [exit code N]（成功为 0）。总超时默认 10 分钟（timeout_s 可调，上限 1 小时），" +
-		"超时终止并带回已产出输出；输出很长用 tail 只取末尾 N 行；长驻/交互命令用 term_* 系工具"
+	return "执行一条很快出结果的命令（当前系统 " + runtime.GOOS + "，POSIX sh 语法：ls、cat、grep、管道与 &&）。" +
+		"只用于几秒内返回的一次性命令：查状态、读版本、小脚本。" +
+		"**会跑较久的一律不要用它**（下载、安装依赖、构建、测试套件、dev server、容器）——同步等待期间看不到进度、被终止只剩尾部输出；这类用 term_action 的 run 动作。" +
+		"默认 60 秒超时（timeout_s 上限 300 秒），超时终止并带回已产出输出。" +
+		"末行恒带 [exit code N]（成功为 0）；输出很长用 tail 只取末尾 N 行"
+}
+
+/*
+	capTerminalOutput 同步命令的输出封顶：超过 头+尾 保留量时，中间折叠成一行
+
+省略说明（保留首尾——开头的报错与结尾的结果都要在）。
+*/
+func capTerminalOutput(s string) string {
+	if len(s) <= termOutHead+termOutTail {
+		return s
+	}
+	head, tail := s[:termOutHead], s[len(s)-termOutTail:]
+	return head + "\n…（中间省略 " + strconv.Itoa(len(s)-termOutHead-termOutTail) + " 字节；输出这么长说明该用共享终端或 tail/重定向）…\n" + tail
 }
