@@ -111,7 +111,12 @@ func TestOnLoopStopsAtAssistantBoundary(t *testing.T) {
 	}
 }
 
-/* 文件缺失：tool 结果原样保留，不插图 */
+/*
+文件缺失：不插图，并把标记改写成带 error 的说明。
+
+留着原标记的话模型会以为自己拿到了图——恢复旧会话时附件早被清、标记还在
+历史里，模型就会凭空描述一张没看到的图。
+*/
 func TestOnLoopMissingFile(t *testing.T) {
 	h := New(fakeFS{files: map[string][]byte{}})
 	state := &types.LoopState{Messages: []types.Message{
@@ -124,8 +129,67 @@ func TestOnLoopMissingFile(t *testing.T) {
 	if len(state.Messages) != 2 {
 		t.Fatalf("missing file should not insert, got %d", len(state.Messages))
 	}
-	if state.Messages[1].Content != imageLoadedMark("/gone.png", "") {
-		t.Fatalf("tool result should be untouched: %q", state.Messages[1].Content)
+	got := state.Messages[1].Content
+	if !strings.Contains(got, `error="文件读取失败`) {
+		t.Fatalf("标记应改写成带 error 的说明: %q", got)
+	}
+	if !strings.Contains(got, `/gone.png`) {
+		t.Fatalf("改写后应保留路径: %q", got)
+	}
+	// 改写后的标记不能再被当成待加载标记（否则每轮都尝试一遍）
+	if imageMarkRe.MatchString(got) {
+		t.Fatalf("error 标记不应匹配 imageMarkRe: %q", got)
+	}
+}
+
+/*
+超上限的图片也改写标记，且原因要说清楚是尺寸问题。
+*/
+func TestOnLoopOversizeImage(t *testing.T) {
+	big := make([]byte, readMaxImageBytes+1)
+	copy(big, []byte("\x89PNG\r\n\x1a\n"))
+	h := New(fakeFS{files: map[string][]byte{"/big.png": big}})
+	state := &types.LoopState{Messages: []types.Message{
+		{Role: types.RoleAssistant, ToolCalls: []types.ToolCall{{ID: "c1"}}},
+		{Role: types.RoleTool, ToolCallID: "c1", Content: imageLoadedMark("/big.png", "")},
+	}}
+	if err := h.OnLoop(context.Background(), state); err != nil {
+		t.Fatalf("onloop: %v", err)
+	}
+	if len(state.Messages) != 2 {
+		t.Fatalf("oversize should not insert, got %d", len(state.Messages))
+	}
+	got := state.Messages[1].Content
+	if !strings.Contains(got, "超过") || !strings.Contains(got, "上限") {
+		t.Fatalf("超限原因应说明尺寸: %q", got)
+	}
+}
+
+/*
+一批里部分成功、部分失败：成功照常插图，失败的各自改写。
+*/
+func TestOnLoopPartialFailure(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\n" + strings.Repeat("x", 32))
+	h := New(fakeFS{files: map[string][]byte{"/ok.png": png}})
+	content := imageLoadedMark("/ok.png", "") + "\n" + imageLoadedMark("/missing.png", "")
+	state := &types.LoopState{Messages: []types.Message{
+		{Role: types.RoleAssistant, ToolCalls: []types.ToolCall{{ID: "c1"}}},
+		{Role: types.RoleTool, ToolCallID: "c1", Content: content},
+	}}
+	if err := h.OnLoop(context.Background(), state); err != nil {
+		t.Fatalf("onloop: %v", err)
+	}
+	if len(state.Messages) != 3 {
+		t.Fatalf("应插入一条图片消息, got %d", len(state.Messages))
+	}
+	if !strings.Contains(state.Messages[1].Content, `error="`) {
+		t.Fatalf("失败的标记应被改写: %q", state.Messages[1].Content)
+	}
+	if !strings.Contains(state.Messages[1].Content, `/ok.png`) {
+		t.Fatalf("成功的路径应保留: %q", state.Messages[1].Content)
+	}
+	if len(state.Messages[2].Images) != 1 {
+		t.Fatalf("成功的那张应插图, got %d", len(state.Messages[2].Images))
 	}
 }
 
