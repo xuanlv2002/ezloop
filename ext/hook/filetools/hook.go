@@ -138,14 +138,14 @@ func (h *Hook) OnLoop(ctx context.Context, state *types.LoopState) error {
 			}
 			img, err := h.loadImage(ctx, path)
 			if err != nil {
-				/* 加载失败必须把标记改成明确说明：留着原标记的话，模型看到
-				   <image_loaded path="..."/> 会以为自己拿到了图，然后凭空描述
+				/* 加载失败必须把请求标记改成明确说明：留着原标记的话，模型看到
+				   <image_loading path="..."/> 会以为自己拿到了图，然后凭空描述
 				   一张没看到的图。典型场景是恢复旧会话——标记在历史里，而
 				   附件早被清理。改写后的标记带 error 属性，不再匹配
 				   imageMarkRe（path 后不是 note 也不是 />），不会被重复处理。 */
 				repls = append(repls, repl{
 					start: loc[0], end: loc[1],
-					text: fmt.Sprintf(`<%s path=%q error=%q/>`, imageLoadedTag, path, err.Error()),
+					text: fmt.Sprintf(`<%s path=%q error=%q/>`, imageLoadingTag, path, err.Error()),
 				})
 				continue
 			}

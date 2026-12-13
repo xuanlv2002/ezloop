@@ -35,8 +35,8 @@ func TestOnLoopConvertsMarkToImageMessage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	if !strings.Contains(out, `<image_loaded path="/tmp/a.png"/>`) {
-		t.Fatalf("read output = %q, want mark", out)
+	if !strings.Contains(out, `<image_loading path="/tmp/a.png"/>`) {
+		t.Fatalf("read output = %q, want image_loading mark（工具结果里是“请加载”的请求，不是已加载）", out)
 	}
 	state := &types.LoopState{Messages: []types.Message{
 		{Role: types.RoleUser, Content: "q"},
@@ -59,8 +59,8 @@ func TestOnLoopConvertsMarkToImageMessage(t *testing.T) {
 	if img.Content != "<image_loaded>\n/tmp/a.png\n</image_loaded>" {
 		t.Fatalf("content = %q", img.Content)
 	}
-	if !strings.Contains(state.Messages[2].Content, `<image_loaded path="/tmp/a.png"/>`) {
-		t.Fatalf("tool result should keep mark verbatim: %q", state.Messages[2].Content)
+	if !strings.Contains(state.Messages[2].Content, `<image_loading path="/tmp/a.png"/>`) {
+		t.Fatalf("tool result should keep the request mark verbatim: %q", state.Messages[2].Content)
 	}
 }
 
@@ -69,8 +69,8 @@ func TestOnLoopMergesBatchMarks(t *testing.T) {
 	h := New(fakeFS{files: map[string][]byte{"/tmp/a.png": png1x1, "/tmp/b.png": png1x1}})
 	state := &types.LoopState{Messages: []types.Message{
 		{Role: types.RoleAssistant, ToolCalls: []types.ToolCall{{ID: "c1"}, {ID: "c2"}}},
-		{Role: types.RoleTool, ToolCallID: "c1", Content: imageLoadedMark("/tmp/a.png", "")},
-		{Role: types.RoleTool, ToolCallID: "c2", Content: imageLoadedMark("/tmp/b.png", "")},
+		{Role: types.RoleTool, ToolCallID: "c1", Content: imageLoadingMark("/tmp/a.png", "")},
+		{Role: types.RoleTool, ToolCallID: "c2", Content: imageLoadingMark("/tmp/b.png", "")},
 	}}
 	if err := h.OnLoop(context.Background(), state); err != nil {
 		t.Fatalf("onloop: %v", err)
@@ -91,11 +91,11 @@ func TestOnLoopMergesBatchMarks(t *testing.T) {
 func TestOnLoopStopsAtAssistantBoundary(t *testing.T) {
 	h := New(fakeFS{files: map[string][]byte{"/tmp/a.png": png1x1}})
 	state := &types.LoopState{Messages: []types.Message{
-		{Role: types.RoleTool, ToolCallID: "c0", Content: imageLoadedMark("/tmp/a.png", "")}, // 上批残留
+		{Role: types.RoleTool, ToolCallID: "c0", Content: imageLoadingMark("/tmp/a.png", "")}, // 上批残留
 		{Role: types.RoleAssistant, Content: "answer"},
 		{Role: types.RoleUser, Content: "q"},
 		{Role: types.RoleAssistant, ToolCalls: []types.ToolCall{{ID: "c1"}}},
-		{Role: types.RoleTool, ToolCallID: "c1", Content: imageLoadedMark("/tmp/a.png", "")},
+		{Role: types.RoleTool, ToolCallID: "c1", Content: imageLoadingMark("/tmp/a.png", "")},
 	}}
 	if err := h.OnLoop(context.Background(), state); err != nil {
 		t.Fatalf("onloop: %v", err)
@@ -103,11 +103,15 @@ func TestOnLoopStopsAtAssistantBoundary(t *testing.T) {
 	if len(state.Messages) != 6 {
 		t.Fatalf("messages = %d, want 6 (只处理边界后的)", len(state.Messages))
 	}
-	if !strings.Contains(state.Messages[0].Content, "<image_loaded") {
+	if !strings.Contains(state.Messages[0].Content, "<image_loading") {
 		t.Fatalf("stale mark should be left untouched: %q", state.Messages[0].Content)
 	}
 	if !strings.Contains(state.Messages[5].Content, "<image_loaded>\n/tmp/a.png") {
-		t.Fatalf("new mark should convert: %q", state.Messages[5].Content)
+		t.Fatalf("new mark should convert to image_loaded message: %q", state.Messages[5].Content)
+	}
+	/* 两者必须区分：工具结果是 image_loading（请求），转换后是 image_loaded（已加载） */
+	if strings.Contains(state.Messages[5].Content, "image_loading") {
+		t.Fatalf("转换后不该还带请求标记: %q", state.Messages[5].Content)
 	}
 }
 
@@ -121,7 +125,7 @@ func TestOnLoopMissingFile(t *testing.T) {
 	h := New(fakeFS{files: map[string][]byte{}})
 	state := &types.LoopState{Messages: []types.Message{
 		{Role: types.RoleAssistant, ToolCalls: []types.ToolCall{{ID: "c1"}}},
-		{Role: types.RoleTool, ToolCallID: "c1", Content: imageLoadedMark("/gone.png", "")},
+		{Role: types.RoleTool, ToolCallID: "c1", Content: imageLoadingMark("/gone.png", "")},
 	}}
 	if err := h.OnLoop(context.Background(), state); err != nil {
 		t.Fatalf("onloop: %v", err)
@@ -151,7 +155,7 @@ func TestOnLoopOversizeImage(t *testing.T) {
 	h := New(fakeFS{files: map[string][]byte{"/big.png": big}})
 	state := &types.LoopState{Messages: []types.Message{
 		{Role: types.RoleAssistant, ToolCalls: []types.ToolCall{{ID: "c1"}}},
-		{Role: types.RoleTool, ToolCallID: "c1", Content: imageLoadedMark("/big.png", "")},
+		{Role: types.RoleTool, ToolCallID: "c1", Content: imageLoadingMark("/big.png", "")},
 	}}
 	if err := h.OnLoop(context.Background(), state); err != nil {
 		t.Fatalf("onloop: %v", err)
@@ -171,7 +175,7 @@ func TestOnLoopOversizeImage(t *testing.T) {
 func TestOnLoopPartialFailure(t *testing.T) {
 	png := []byte("\x89PNG\r\n\x1a\n" + strings.Repeat("x", 32))
 	h := New(fakeFS{files: map[string][]byte{"/ok.png": png}})
-	content := imageLoadedMark("/ok.png", "") + "\n" + imageLoadedMark("/missing.png", "")
+	content := imageLoadingMark("/ok.png", "") + "\n" + imageLoadingMark("/missing.png", "")
 	state := &types.LoopState{Messages: []types.Message{
 		{Role: types.RoleAssistant, ToolCalls: []types.ToolCall{{ID: "c1"}}},
 		{Role: types.RoleTool, ToolCallID: "c1", Content: content},
