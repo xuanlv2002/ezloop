@@ -95,7 +95,7 @@ read_file_meta 元信息（总行数、本次行区间、续读 offset），模�
 上限（readMaxChars）：少数超长行文件（压缩 JS、单行大 JSON）行数不多
 但体量巨大，按字符截断兜底。
 图片文件走魔数判定的独立分支（文本分页对图片是乱码）：默认返回
-imageLoadedMark 标记，由本 hook 的 OnLoop 在回边转换为持久化的
+imageLoadingMark 标记，由本 hook 的 OnLoop 在回边转换为持久化的
 user 图片消息（全协议经 user+Images 通道携带）；装配 WithImageHandler
 时由回调决定（loadAsImage=false 返回宿主文案，如无视觉引导）。
 */
@@ -126,7 +126,7 @@ func readTool(h *Hook) types.Tool {
 						return text, nil
 					}
 				}
-				return imageLoadedMark(in.Path, in.Note), nil
+				return imageLoadingMark(in.Path, in.Note), nil
 			}
 			// 二进制兜底：乱码干爆上下文，直接拒读
 			if kind, bin := binaryKind(in.Path, data); bin {
@@ -164,24 +164,31 @@ func readTool(h *Hook) types.Tool {
 }
 
 /*
-	imageLoadedTag 是图片消息的包裹标签名：user 消息形如
+两个标签各表一件事，名字上是“进行”与“完成”的区别：
 
-<image_loaded>\n路径…\n</image_loaded>，Images 携带 base64（前端按
-它识别渲染缩略图行）。工具结果内的机器标记是自闭合变体（见下）。
+  - image_loading：工具结果里的**请求标记**（自闭合）。它只说明「请把这张图
+    加载进上下文」，此刻还没有图片数据。失败时改成带 error 属性的同标签。
+  - image_loaded：真正的**图片消息**（user 角色，Images 携 base64）。
+
+为什么必须分开：两者曾共用 image_loaded，模型看到工具结果里的标记会以为自己
+已经拿到了图，然后凭空描述一张没看到的图。
 */
-const imageLoadedTag = "image_loaded"
+const (
+	imageLoadingTag = "image_loading" // 工具结果内的请求标记
+	imageLoadedTag  = "image_loaded"  // 已加载的图片消息（Images 携 base64）
+)
 
 /*
-	imageLoadedMark 是工具结果内的机器标记：OnLoop 识别并转换为
+imageLoadingMark 是工具结果内的机器标记：OnLoop 识别并转换为
 
 user 图片消息（只在"结果入史→回边"窗口存在，历史里保留原样）。
 note 非空时写入标记，OnLoop 会把它带到图片消息里。
 */
-func imageLoadedMark(path, note string) string {
+func imageLoadingMark(path, note string) string {
 	if note = markerNote(note); note != "" {
-		return fmt.Sprintf(`<%s path=%q note="%s"/>`, imageLoadedTag, path, note)
+		return fmt.Sprintf(`<%s path=%q note="%s"/>`, imageLoadingTag, path, note)
 	}
-	return fmt.Sprintf(`<%s path=%q/>`, imageLoadedTag, path)
+	return fmt.Sprintf(`<%s path=%q/>`, imageLoadingTag, path)
 }
 
 /*
@@ -193,8 +200,8 @@ func markerNote(s string) string {
 	return strings.ReplaceAll(strings.Join(strings.Fields(s), " "), `"`, `'`)
 }
 
-/* imageMarkRe 解析标记里的路径与可选目的。 */
-var imageMarkRe = regexp.MustCompile(`<image_loaded path="([^"]*)"(?: note="([^"]*)")?\s*/>`)
+/* imageMarkRe 解析请求标记里的路径与可选目的（只认 image_loading，不认已加载后的 image_loaded）。 */
+var imageMarkRe = regexp.MustCompile(`<image_loading path="([^"]*)"(?: note="([^"]*)")?\s*/>`)
 
 /* imageMime 按魔数判定常见图片格式（覆盖多模态 API 的主流接受集）。 */
 func imageMime(b []byte) string {

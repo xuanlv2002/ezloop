@@ -7,6 +7,7 @@ package filetools
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -93,8 +94,11 @@ assistant 停止（批内 tool_use 的载体）。批内全部标记对应的图
 ——重启后 provider 直接带图。目的行紧跟在对应路径之后，让模型后续
 回看时知道每张图当时为何存在。
 
-已入史的 tool 结果不改写：标记文本自解释（图片消息紧随其后），加载
-失败的标记留着（模型见标记无图自会重读）。不会重复加载：先有
+已加载成功的 tool 结果不改写：标记文本自解释（图片消息紧随其后）。
+加载**失败**的标记会被改写成带 error 属性的说明（见下）——原逻辑留着
+原标记不管，但模型看到 `<image_loaded path="..."/>` 会以为自己拿到了
+图，然后凭空描述一张没看到的图；恢复旧会话时尤其常见（标记在历史里，
+附件早已被清理）。
 assistant（tool_use）才有 tool 结果，上一批之后必有新的 assistant
 边界挡住回扫；取消轮残留进历史的标记不补偿。
 */
@@ -115,12 +119,46 @@ func (h *Hook) OnLoop(ctx context.Context, state *types.LoopState) error {
 	var imgs []types.ImagePart
 	var paths, notes []string
 	for _, i := range toolIdx {
-		for _, match := range imageMarkRe.FindAllStringSubmatch(state.Messages[i].Content, -1) {
-			if img, ok := h.loadImage(ctx, match[1]); ok {
-				imgs = append(imgs, img)
-				paths = append(paths, match[1])
-				notes = append(notes, match[2])
+		content := state.Messages[i].Content
+		locs := imageMarkRe.FindAllStringSubmatchIndex(content, -1)
+		if len(locs) == 0 {
+			continue
+		}
+		// 失败标记的改写位置：收集后从后往前替换，避免索引偏移
+		type repl struct {
+			start, end int
+			text       string
+		}
+		var repls []repl
+		for _, loc := range locs {
+			path := content[loc[2]:loc[3]]
+			note := ""
+			if loc[4] >= 0 {
+				note = content[loc[4]:loc[5]]
 			}
+			img, err := h.loadImage(ctx, path)
+			if err != nil {
+				/* 加载失败必须把请求标记改成明确说明：留着原标记的话，模型看到
+				   <image_loading path="..."/> 会以为自己拿到了图，然后凭空描述
+				   一张没看到的图。典型场景是恢复旧会话——标记在历史里，而
+				   附件早被清理。改写后的标记带 error 属性，不再匹配
+				   imageMarkRe（path 后不是 note 也不是 />），不会被重复处理。 */
+				repls = append(repls, repl{
+					start: loc[0], end: loc[1],
+					text: fmt.Sprintf(`<%s path=%q error=%q/>`, imageLoadingTag, path, err.Error()),
+				})
+				continue
+			}
+			imgs = append(imgs, img)
+			paths = append(paths, path)
+			notes = append(notes, note)
+		}
+		for j := len(repls) - 1; j >= 0; j-- { // 从后往前改，前面位置不受影响
+			r := repls[j]
+			content = content[:r.start] + r.text + content[r.end:]
+		}
+		if len(repls) > 0 {
+			state.Messages[i].Content = content
 		}
 	}
 	if len(imgs) == 0 {
@@ -143,17 +181,21 @@ func (h *Hook) OnLoop(ctx context.Context, state *types.LoopState) error {
 	return nil
 }
 
-/* loadImage 读盘并转为 ImagePart（魔数推 MIME、上限校验）。 */
-func (h *Hook) loadImage(ctx context.Context, path string) (types.ImagePart, bool) {
+/* loadImage 读盘并转为 ImagePart（魔数推 MIME、上限校验）。失败时返回原因给调用方改写标记。 */
+func (h *Hook) loadImage(ctx context.Context, path string) (types.ImagePart, error) {
 	data, err := h.fsys.Read(ctx, path)
-	if err != nil || len(data) > readMaxImageBytes {
-		return types.ImagePart{}, false
+	if err != nil {
+		return types.ImagePart{}, fmt.Errorf("文件读取失败（可能已被删除或路径不对），图片未加载进上下文")
+	}
+	if len(data) > readMaxImageBytes {
+		return types.ImagePart{}, fmt.Errorf("图片 %d 字节，超过 %d 字节上限，未加载进上下文；请先缩小或改用路径引用",
+			len(data), readMaxImageBytes)
 	}
 	mime := imageMime(data)
 	if mime == "" {
-		return types.ImagePart{}, false
+		return types.ImagePart{}, fmt.Errorf("不是可识别的图片格式，未加载进上下文")
 	}
-	return types.ImagePart{MimeType: mime, Data: base64.StdEncoding.EncodeToString(data)}, true
+	return types.ImagePart{MimeType: mime, Data: base64.StdEncoding.EncodeToString(data)}, nil
 }
 
 /* lockPath 返回路径级修改队列锁：同一文件的修改串行，不同文件并行。 */
