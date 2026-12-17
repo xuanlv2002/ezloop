@@ -393,6 +393,43 @@ func TestTerminalTimeout(t *testing.T) {
 	t.Fatal("no tool result message")
 }
 
+// 用户手动停止/打断本轮时父 ctx 被取消：被杀的退出码不成立，结果应是
+// 明确的中断说明而不是 [exit code N]（否则模型下一轮会当成命令失败重试）。
+func TestTerminalCancel(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns a real shell")
+	}
+	fsys := fs.NewLocal(t.TempDir())
+	hook := New(fsys)
+	hang := "sleep 30"
+	if runtime.GOOS == "windows" {
+		hang = "ping -n 30 127.0.0.1 > nul"
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(500*time.Millisecond, cancel)
+	p := testutil.Scripted(
+		testutil.ToolCalls(testutil.Call("1", "terminal", `{"command":"`+hang+`"}`)),
+		testutil.Text("done"),
+	)
+	state, _ := core.NewAgent(p, core.WithHooks(hook)).Run(ctx, "hi")
+	for _, m := range state.Messages {
+		if m.Role != types.RoleTool {
+			continue
+		}
+		if m.Err != "" {
+			t.Fatalf("cancel must not be tool error: %q", m.Err)
+		}
+		if strings.Contains(m.Content, "[exit code") {
+			t.Fatalf("cancelled command must not carry exit code: %q", m.Content)
+		}
+		if !strings.Contains(m.Content, "用户手动停止") {
+			t.Fatalf("cancel marker missing: %q", m.Content)
+		}
+		return
+	}
+	t.Fatal("no tool result message")
+}
+
 // 引号参数原样执行：Windows 上 EscapeArg 的 \" 转义 cmd 不认，带引号
 // 的参数（findstr /C:"…"、含空格路径）曾整条损坏——回归护栏。
 func TestTerminalQuotedArgs(t *testing.T) {
