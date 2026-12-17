@@ -365,7 +365,9 @@ terminalcmd_windows.go）。仍按 OEM 代码页输出的老程序由 decodeOutp
 输出为 stdout+stderr 合并，进上下文前做不丢信息的清理（cleanOutput）：
 剥 ANSI 转义、合并 \r 进度覆盖。退出码恒在末行（[exit code N]，成功也带
 0）；退出码非零时输出与退出码一并作为正常结果返回（不报工具错误）——
-真实报错信息是模型自纠的依据，仅执行失败（无法启动/取消）才是 error。
+真实报错信息是模型自纠的依据，仅执行失败（无法启动）才是 error。
+用户手动停止/打断本轮时父 ctx 被取消、进程被杀，此时的退出码不成立，
+改写为明确的中断说明（不带 exit code），避免模型下一轮当成命令失败重试。
 命令留下后台子进程（& 启动的服务、dev server、容器）时管道写端被占，
 进程退出后 I/O 不会结束——这不影响已拿到的输出与退出码，照常返回并
 注明（此前被当成执行失败，整段输出被丢掉）。
@@ -390,6 +392,11 @@ func terminalTool(workDir string) types.Tool {
 				// 超时与退出码同权：作为正常结果返回（已产出输出 + 标记），
 				// 模型据此改用 term_* 或调大 timeout_s 重跑，不误判命令失败
 				return tailLines(out, in.Tail) + fmt.Sprintf("\n[超时 %s 后终止：命令未跑完。terminal 只用于几秒内出结果的命令；会跑较久的（下载/构建/dev server/容器）改用 term_action 的 run 动作——不阻塞、能看进度、可取最终结果]", timeout), nil
+			}
+			if ctx.Err() != nil {
+				// 用户手动停止/打断本轮：进程被杀留下的退出码不是命令的结果，
+				// 不能写成 [exit code 1] 让模型误判失败并重试
+				return tailLines(out, in.Tail) + "\n[本轮已被用户手动停止（或打断），命令在执行中被中断，结果不完整——不是命令执行失败，无需重试]", nil
 			}
 			if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 				// ErrWaitDelay = 进程已退出、只是 I/O 没收口（后台子进程占着管道）：
