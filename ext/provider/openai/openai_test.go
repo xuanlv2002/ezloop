@@ -41,7 +41,7 @@ func TestInvokeParsesReasoningAndCachedUsage(t *testing.T) {
 		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"answer","reasoning_content":"thinking"}}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_cache_hit_tokens":64}}`)
 	}))
 	defer srv.Close()
-	p := New(Options{BaseURL: srv.URL, APIKey: "x", Model: "m"})
+	p := New(Options{BaseURL: srv.URL + "/v1/chat/completions", APIKey: "x", Model: "m"})
 
 	resp, err := p.Invoke(context.Background(), &types.ModelRequest{})
 	if err != nil {
@@ -71,7 +71,7 @@ func TestStreamAggregatesReasoning(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	p := New(Options{BaseURL: srv.URL, APIKey: "x", Model: "m"})
+	p := New(Options{BaseURL: srv.URL + "/v1/chat/completions", APIKey: "x", Model: "m"})
 
 	var reasoning, content strings.Builder
 	resp, err := p.Stream(context.Background(), &types.ModelRequest{}, func(c types.ModelChunk) error {
@@ -101,7 +101,7 @@ func TestRequestDropsReasoning(t *testing.T) {
 		fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
 	}))
 	defer srv.Close()
-	p := New(Options{BaseURL: srv.URL, APIKey: "x", Model: "m"})
+	p := New(Options{BaseURL: srv.URL + "/v1/chat/completions", APIKey: "x", Model: "m"})
 
 	req := &types.ModelRequest{Messages: []types.Message{
 		{Role: types.RoleUser, Content: "q"},
@@ -127,7 +127,7 @@ func TestMultimodalContentSerialization(t *testing.T) {
 		fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
 	}))
 	defer srv.Close()
-	p := New(Options{BaseURL: srv.URL, APIKey: "x", Model: "m"})
+	p := New(Options{BaseURL: srv.URL + "/v1/chat/completions", APIKey: "x", Model: "m"})
 
 	req := &types.ModelRequest{Messages: []types.Message{
 		{Role: types.RoleUser, Content: "看图", Images: []types.ImagePart{

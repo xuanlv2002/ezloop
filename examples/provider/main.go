@@ -112,7 +112,7 @@ func main() {
 		os.Exit(1)
 	}
 	p := openai.New(openai.Options{
-		BaseURL: env("OPENAI_BASE_URL", "https://api.siliconflow.cn/v1"),
+		BaseURL: env("OPENAI_BASE_URL", "https://api.siliconflow.cn/v1/chat/completions"),
 		APIKey:  os.Getenv("OPENAI_API_KEY"),
 		Model:   env("EZLOOP_MODEL", "Qwen/Qwen3-Omni-30B-A3B-Instruct"),
 	})

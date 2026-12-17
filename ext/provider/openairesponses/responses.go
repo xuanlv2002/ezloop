@@ -1,6 +1,6 @@
 /*
 Package openairesponses 实现 OpenAI Responses 格式的 Provider
-（POST {BaseURL}/responses），DeepSeek、OpenAI 等兼容端点替换
+（BaseURL 是完整请求地址，原样 POST，不拼接路径），DeepSeek、OpenAI 等兼容端点替换
 BaseURL 即可接入。API 无状态：每次请求回传完整 input item 列表
 （消息 / function_call / function_call_output），system 走顶层
 instructions。
@@ -21,13 +21,14 @@ import (
 	"github.com/xuanlv2002/ezloop/types"
 )
 
-const DefaultBaseURL = "https://api.deepseek.com"
+const DefaultBaseURL = "https://api.deepseek.com/responses"
 
 /* DefaultTimeout 是默认超时：流式=空闲超时（两批 SSE 数据之间），非流式=单次请求全程。 */
 const DefaultTimeout = 5 * time.Minute
 
 type Options struct {
-	// BaseURL 形如 https://api.deepseek.com，实际请求 {BaseURL}/responses。
+	// BaseURL 是完整请求地址（含端点路径，如 https://api.deepseek.com/responses），
+	// 原样请求。
 	BaseURL string
 	APIKey  string
 	Model   string
@@ -274,7 +275,7 @@ func (p *Provider) post(ctx context.Context, req *respRequest) (*http.Response, 
 		return nil, err
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		p.opts.BaseURL+"/responses", bytes.NewReader(body))
+		p.opts.BaseURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

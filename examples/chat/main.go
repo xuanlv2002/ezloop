@@ -150,7 +150,7 @@ func main() {
 
 	// ── 组装：全部 hook / warp / 超参 ──
 	p := openai.New(openai.Options{
-		BaseURL: env("OPENAI_BASE_URL", "https://api.siliconflow.cn/v1"),
+		BaseURL: env("OPENAI_BASE_URL", "https://api.siliconflow.cn/v1/chat/completions"),
 		APIKey:  os.Getenv("OPENAI_API_KEY"),
 		Model:   env("EZLOOP_MODEL", "deepseek-ai/DeepSeek-V3.2"),
 	})

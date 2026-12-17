@@ -39,6 +39,10 @@ type Message struct {
 	// 协议要求请求不回传，Provider 构造请求时丢弃。
 	Reasoning string `json:"reasoning,omitempty"`
 
+	// 思考块的签名（Anthropic 协议）：思考模式 + 工具调用时回传必须带
+	// 原样签名，否则厂商拒绝或校验失败。
+	ReasoningSignature string `json:"reasoning_signature,omitempty"`
+
 	// 多模态图片输入（仅 user 消息携带）。base64 内嵌消息：落盘/恢复、
 	// fork 复制、trim 折叠段随消息自然流转；Provider 按各自协议转
 	// content parts（chat/completions image_url / responses input_image /
