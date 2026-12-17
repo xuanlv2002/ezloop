@@ -1,7 +1,7 @@
 /*
 Package openai 实现 OpenAI 兼容协议的 Provider，
 任何兼容 /chat/completions 的端点（OpenAI/DeepSeek/vLLM/Ollama 等）
-只需替换 BaseURL 即可接入。
+只需替换 BaseURL（完整请求地址）即可接入。
 */
 package openai
 
@@ -18,13 +18,14 @@ import (
 	"github.com/xuanlv2002/ezloop/types"
 )
 
-const DefaultBaseURL = "https://api.openai.com/v1"
+const DefaultBaseURL = "https://api.openai.com/v1/chat/completions"
 
 /* DefaultTimeout 是默认超时：流式=空闲超时（两批 SSE 数据之间），非流式=单次请求全程。 */
 const DefaultTimeout = 5 * time.Minute
 
 type Options struct {
-	// BaseURL 形如 https://api.openai.com/v1，实际请求 {BaseURL}/chat/completions。
+	// BaseURL 是完整请求地址（含端点路径，如 https://api.openai.com/v1/chat/completions），
+	// 原样请求。
 	BaseURL string
 	APIKey  string
 	Model   string
@@ -253,7 +254,7 @@ func (p *Provider) post(ctx context.Context, req *chatRequest) (*http.Response, 
 		return nil, err
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		p.opts.BaseURL+"/chat/completions", bytes.NewReader(body))
+		p.opts.BaseURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

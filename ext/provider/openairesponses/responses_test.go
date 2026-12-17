@@ -60,7 +60,7 @@ func TestInvokeParsesOutput(t *testing.T) {
 		],"usage":{"input_tokens":100,"output_tokens":10,"input_tokens_details":{"cached_tokens":64}}}`)
 	}))
 	defer srv.Close()
-	p := New(Options{BaseURL: srv.URL, APIKey: "x", Model: "m"})
+	p := New(Options{BaseURL: srv.URL + "/responses", APIKey: "x", Model: "m"})
 
 	resp, err := p.Invoke(context.Background(), &types.ModelRequest{})
 	if err != nil {
@@ -95,7 +95,7 @@ func TestStreamAggregates(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	p := New(Options{BaseURL: srv.URL, APIKey: "x", Model: "m"})
+	p := New(Options{BaseURL: srv.URL + "/responses", APIKey: "x", Model: "m"})
 
 	var content, reasoning strings.Builder
 	resp, err := p.Stream(context.Background(), &types.ModelRequest{}, func(c types.ModelChunk) error {
@@ -135,7 +135,7 @@ func TestStreamCallIDFromDone(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	p := New(Options{BaseURL: srv.URL, APIKey: "x", Model: "m"})
+	p := New(Options{BaseURL: srv.URL + "/responses", APIKey: "x", Model: "m"})
 
 	resp, err := p.Stream(context.Background(), &types.ModelRequest{}, nil)
 	if err != nil {
