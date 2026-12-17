@@ -16,6 +16,9 @@ type ModelResponse struct {
 	Usage     Usage
 	// 推理模型的思考过程，入史到 Message.Reasoning（不回传 Provider）。
 	Reasoning string
+	// 思考块签名（Anthropic 协议）：入史到 Message.ReasoningSignature，
+	// 下一次请求原样回传。
+	ReasoningSignature string
 }
 
 /*

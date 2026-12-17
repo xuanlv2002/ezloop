@@ -1,6 +1,6 @@
 /*
 Package anthropic 实现 Anthropic Messages 协议的 Provider
-（POST {BaseURL}/v1/messages）。协议要点：system 走顶层参数、
+（BaseURL 是完整请求地址，原样 POST，不拼接路径）。协议要点：system 走顶层参数、
 max_tokens 必填、tool 结果以 user 角色 tool_result 块回传、相邻同
 角色消息须合并——toAnthropic 的 emit 追加语义统一覆盖。
 */
@@ -20,7 +20,7 @@ import (
 	"github.com/xuanlv2002/ezloop/types"
 )
 
-const DefaultBaseURL = "https://api.anthropic.com"
+const DefaultBaseURL = "https://api.anthropic.com/v1/messages"
 
 /* DefaultTimeout 是默认超时：流式=空闲超时（两批 SSE 数据之间），非流式=单次请求全程。 */
 const DefaultTimeout = 5 * time.Minute
@@ -36,7 +36,8 @@ const DefaultMaxTokens = 65536
 const APIVersion = "2023-06-01"
 
 type Options struct {
-	// BaseURL 形如 https://api.anthropic.com，实际请求 {BaseURL}/v1/messages。
+	// BaseURL 是完整请求地址（含端点路径，如 https://api.anthropic.com/v1/messages），
+	// 原样请求。
 	BaseURL string
 	APIKey  string
 	Model   string
@@ -115,6 +116,8 @@ type antBlock struct {
 
 	Text     string `json:"text,omitempty"`     // text
 	Thinking string `json:"thinking,omitempty"` // thinking（响应侧）
+	// Signature 是 thinking 块的签名：响应侧下发，请求侧回传时必须原样带上
+	Signature string `json:"signature,omitempty"`
 
 	Source *antImageSource `json:"source,omitempty"` // image
 
@@ -176,10 +179,11 @@ type streamEvent struct {
 }
 
 type antDelta struct {
-	Type string `json:"type"` // text_delta | thinking_delta | input_json_delta
+	Type string `json:"type"` // text_delta | thinking_delta | input_json_delta | signature_delta
 
 	Text        string `json:"text,omitempty"`
 	Thinking    string `json:"thinking,omitempty"`
+	Signature   string `json:"signature,omitempty"`
 	PartialJSON string `json:"partial_json,omitempty"`
 }
 
@@ -205,7 +209,9 @@ func asObject(raw json.RawMessage) json.RawMessage {
 toAnthropic 把消息历史转换为协议消息列表：system 抽顶层；tool 消息转
 user 角色 tool_result 块。emit 的"同角色追加"天然满足协议约束——相邻
 user/tool 聚合单 turn、连续 assistant 合并、tool_result 紧跟 tool_use
-所在的 assistant（历史顺序保证配对相邻）。Reasoning 不回传。
+所在的 assistant（历史顺序保证配对相邻）。assistant 带着思考历史时回传
+thinking 块（含签名）——思考模式 + 工具调用下厂商要求模型思考过的
+assistant 消息把思考内容原样带回，否则报 Missing reasoning_content。
 */
 func toAnthropic(msgs []types.Message) (string, []antMessage) {
 	var sys []string
@@ -233,6 +239,9 @@ func toAnthropic(msgs []types.Message) (string, []antMessage) {
 				}})
 			}
 		case types.RoleAssistant:
+			if m.Reasoning != "" {
+				emit("assistant", antBlock{Type: "thinking", Thinking: m.Reasoning, Signature: m.ReasoningSignature})
+			}
 			if m.Content != "" {
 				emit("assistant", antBlock{Type: "text", Text: m.Content})
 			}
@@ -272,6 +281,9 @@ func fromContent(blocks []antBlock, usage types.Usage) *types.ModelResponse {
 			resp.Content += b.Text
 		case "thinking":
 			resp.Reasoning += b.Thinking
+			if b.Signature != "" {
+				resp.ReasoningSignature = b.Signature
+			}
 		case "tool_use":
 			args := b.Input
 			if len(args) == 0 {
@@ -293,7 +305,7 @@ func (p *Provider) post(ctx context.Context, req *antRequest) (*http.Response, e
 		return nil, err
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		p.opts.BaseURL+"/v1/messages", bytes.NewReader(body))
+		p.opts.BaseURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -424,6 +436,8 @@ stream:
 				if err := emit(types.ModelChunk{ReasoningDelta: d.Thinking}); err != nil {
 					return nil, err
 				}
+			case "signature_delta":
+				final.ReasoningSignature += d.Signature
 			case "input_json_delta":
 				c := acc[ev.Index]
 				if c == nil {

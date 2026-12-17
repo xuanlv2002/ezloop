@@ -128,10 +128,11 @@ func (a *Agent) Run(ctx context.Context, input string, runOpts ...RunOption) (st
 		state.Usage.Add(resp.Usage)
 
 		state.AppendMessage(types.Message{
-			Role:      types.RoleAssistant,
-			Content:   resp.Content,
-			ToolCalls: resp.ToolCalls,
-			Reasoning: resp.Reasoning,
+			Role:               types.RoleAssistant,
+			Content:            resp.Content,
+			ToolCalls:          resp.ToolCalls,
+			Reasoning:          resp.Reasoning,
+			ReasoningSignature: resp.ReasoningSignature,
 		})
 		a.emit(state, event.EventModelEnd, resp)
 
@@ -230,9 +231,10 @@ func (a *Agent) finalWrap(ctx context.Context, model provider.ModelProvider, sta
 	}
 	state.Usage.Add(resp.Usage)
 	state.AppendMessage(types.Message{
-		Role:      types.RoleAssistant,
-		Content:   resp.Content,
-		Reasoning: resp.Reasoning,
+		Role:               types.RoleAssistant,
+		Content:            resp.Content,
+		Reasoning:          resp.Reasoning,
+		ReasoningSignature: resp.ReasoningSignature,
 	})
 	a.emit(state, event.EventModelEnd, resp)
 	return nil

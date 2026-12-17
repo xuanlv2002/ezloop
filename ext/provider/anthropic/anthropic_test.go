@@ -50,6 +50,31 @@ func TestToAnthropic(t *testing.T) {
 	}
 }
 
+// 思考模式 + 工具调用：带 Reasoning 的 assistant 消息回传 thinking 块（含签名），
+// 否则部分厂商报 Missing reasoning_content。
+func TestToAnthropicReturnsThinkingBlock(t *testing.T) {
+	msgs := []types.Message{
+		{Role: types.RoleUser, Content: "hi"},
+		{Role: types.RoleAssistant, Reasoning: "想想", ReasoningSignature: "sig-1", ToolCalls: []types.ToolCall{{ID: "c1", Name: "echo", Args: []byte(`{}`)}}},
+		{Role: types.RoleTool, ToolCallID: "c1", Content: "ok"},
+		{Role: types.RoleAssistant, Reasoning: "再想", Content: "done"},
+	}
+	_, out := toAnthropic(msgs)
+	if len(out) != 4 {
+		t.Fatalf("turns: %+v", out)
+	}
+	a := out[1]
+	if a.Role != "assistant" || len(a.Content) != 2 ||
+		a.Content[0].Type != "thinking" || a.Content[0].Thinking != "想想" || a.Content[0].Signature != "sig-1" ||
+		a.Content[1].Type != "tool_use" {
+		t.Fatalf("assistant thinking turn: %+v", a)
+	}
+	last := out[3]
+	if len(last.Content) != 2 || last.Content[0].Type != "thinking" || last.Content[1].Text != "done" {
+		t.Fatalf("assistant text turn: %+v", last)
+	}
+}
+
 // 非法 Args 容错：包 {"_raw": "..."} 保持 input 为合法 object。
 func TestAsObjectFallback(t *testing.T) {
 	if got := string(asObject(nil)); got != "{}" {
@@ -80,7 +105,7 @@ func TestHeadersAndEndpoint(t *testing.T) {
 		fmt.Fprint(w, `{"content":[{"type":"text","text":"ok"}]}`)
 	}))
 	defer srv.Close()
-	p := New(Options{BaseURL: srv.URL, APIKey: "sk", Model: "m",
+	p := New(Options{BaseURL: srv.URL + "/v1/messages", APIKey: "sk", Model: "m",
 		Headers: map[string]string{"x-org": "ez", "anthropic-version": "2023-01-01"}})
 
 	if _, err := p.Invoke(context.Background(), &types.ModelRequest{}); err != nil {
@@ -94,23 +119,42 @@ func TestHeadersAndEndpoint(t *testing.T) {
 	}
 }
 
+// BaseURL 是完整请求地址：原样 POST，不拼接任何路径（/v1/messages、/messages 均照发）。
+func TestBaseURLUsedAsIs(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		fmt.Fprint(w, `{"content":[{"type":"text","text":"ok"}]}`)
+	}))
+	defer srv.Close()
+	for _, path := range []string{"/v1/messages", "/messages"} {
+		p := New(Options{BaseURL: srv.URL + path, APIKey: "x", Model: "m"})
+		if _, err := p.Invoke(context.Background(), &types.ModelRequest{}); err != nil {
+			t.Fatalf("invoke %s: %v", path, err)
+		}
+		if gotPath != path {
+			t.Fatalf("base %s → path %s", path, gotPath)
+		}
+	}
+}
+
 // 非流式：content 块遍历（text/thinking/tool_use）与 usage 映射。
 func TestInvokeParsesContent(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, `{"content":[
-			{"type":"thinking","thinking":"hmm"},
+			{"type":"thinking","thinking":"hmm","signature":"sig-x"},
 			{"type":"text","text":"answer"},
 			{"type":"tool_use","id":"c1","name":"echo","input":{"m":"a"}}
 		],"usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":64}}`)
 	}))
 	defer srv.Close()
-	p := New(Options{BaseURL: srv.URL, APIKey: "x", Model: "m"})
+	p := New(Options{BaseURL: srv.URL + "/v1/messages", APIKey: "x", Model: "m"})
 
 	resp, err := p.Invoke(context.Background(), &types.ModelRequest{})
 	if err != nil {
 		t.Fatalf("invoke: %v", err)
 	}
-	if resp.Content != "answer" || resp.Reasoning != "hmm" {
+	if resp.Content != "answer" || resp.Reasoning != "hmm" || resp.ReasoningSignature != "sig-x" {
 		t.Fatalf("resp: %+v", resp)
 	}
 	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].ID != "c1" || string(resp.ToolCalls[0].Args) != `{"m":"a"}` {
@@ -133,6 +177,7 @@ func TestStreamFullEventSequence(t *testing.T) {
 			`data: {"type":"content_block_stop","index":0}`,
 			`data: {"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}`,
 			`data: {"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"th"}}`,
+			`data: {"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"sg"}}`,
 			`data: {"type":"content_block_stop","index":1}`,
 			`data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"c1","name":"echo"}}`,
 			`data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"m\":"}}`,
@@ -146,7 +191,7 @@ func TestStreamFullEventSequence(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	p := New(Options{BaseURL: srv.URL, APIKey: "x", Model: "m"})
+	p := New(Options{BaseURL: srv.URL + "/v1/messages", APIKey: "x", Model: "m"})
 
 	var content, reasoning strings.Builder
 	var nameDeltas []string
@@ -163,7 +208,7 @@ func TestStreamFullEventSequence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stream: %v", err)
 	}
-	if resp.Content != "ans" || resp.Reasoning != "th" {
+	if resp.Content != "ans" || resp.Reasoning != "th" || resp.ReasoningSignature != "sg" {
 		t.Fatalf("resp: %+v", resp)
 	}
 	if content.String() != "ans" || reasoning.String() != "th" {
@@ -198,7 +243,7 @@ func TestStreamUsageFromMessageDelta(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	p := New(Options{BaseURL: srv.URL, APIKey: "x", Model: "m"})
+	p := New(Options{BaseURL: srv.URL + "/v1/messages", APIKey: "x", Model: "m"})
 
 	resp, err := p.Stream(context.Background(), &types.ModelRequest{}, func(c types.ModelChunk) error { return nil })
 	if err != nil {
